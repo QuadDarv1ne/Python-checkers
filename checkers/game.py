@@ -43,6 +43,10 @@ MAX_CELL = 132
 # Доля клетки, отводимая под координаты вокруг доски
 PADDING_RATIO = 0.45
 
+# Максимум записей в кэше ходов: чистим при переполнении, чтобы память
+# не росла на длинных партиях и в эндшпиле с большим числом позиций
+MOVES_CACHE_LIMIT = 512
+
 
 @dataclass
 class Snapshot:
@@ -116,6 +120,7 @@ class Game:
         self.__positions: list[Snapshot] = []
         self.__index = 0
         self.__repetitions: dict[tuple, int] = {}
+        self.__moves_cache: dict[tuple, list[Move]] = {}
         self.__quiet_halfmoves = 0
 
         # Фоновый расчёт ИИ
@@ -565,7 +570,29 @@ class Game:
         self.__pending_captures = []
 
     def __masked_moves(self, side: SideType) -> list[Move]:
-        '''Ходы с учётом отложенных побитых шашек'''
+        '''Ходы с учётом отложенных побитых шашек.
+
+        Результат мемоизируется по полному ключу состояния: позиция,
+        отложенные взятия и клетка продолжения серии. Между движениями
+        мыши доска не меняется, а ходы запрашиваются несколько раз за
+        перерисовку (подсветка выбранной шашки, наведение, вид курсора),
+        поэтому повторные запросы берутся из кэша. Ключ различает любое
+        изменение поля, поэтому кэш не может отдать устаревший список.
+        '''
+        if self.__pending_captures:
+            pending_key = tuple((p.x, p.y) for p in self.__pending_captures)
+        else:
+            pending_key = ()
+        if self.__must_continue_from:
+            continue_key = (self.__must_continue_from.x, self.__must_continue_from.y)
+        else:
+            continue_key = None
+        cache_key = (R.position_key(self.__field), side, pending_key,
+                     continue_key, self.__rules.key)
+        cached = self.__moves_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         if not self.__pending_captures:
             moves = R.moves_for_side(self.__field, side, self.__rules)
         else:
@@ -587,6 +614,12 @@ class Game:
             moves = [move for move in moves
                      if move.from_x == self.__must_continue_from.x
                      and move.from_y == self.__must_continue_from.y]
+
+        # Кэш мал и различает позиции: чистим целиком при разрастании,
+        # чтобы память не росла на длинных партиях
+        if len(self.__moves_cache) >= MOVES_CACHE_LIMIT:
+            self.__moves_cache.clear()
+        self.__moves_cache[cache_key] = moves
         return moves
 
     def __can_continue(self, move: Move, captured: list[Point], promoted: bool,
@@ -899,6 +932,7 @@ class Game:
         self.__chain_was_queen = False
         self.__quiet_halfmoves = 0
         self.__repetitions = {}
+        self.__moves_cache = {}
         self.__positions = []
         self.__index = 0
         self.__cancel_thinking_silently()
