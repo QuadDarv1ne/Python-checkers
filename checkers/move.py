@@ -1,4 +1,8 @@
 class Move:
+    '''Перемещение. __slots__ уменьшает память и ускоряет создание — объект создаётся при каждом генерации ходов.'''
+
+    __slots__ = ('__from_x', '__from_y', '__to_x', '__to_y')
+
     def __init__(self, from_x: int = -1, from_y: int = -1, to_x: int = -1, to_y: int = -1):
         self.__from_x = from_x
         self.__from_y = from_y

@@ -983,6 +983,7 @@ class Game:
                 'notation': snapshot.notation,
                 'capture': snapshot.is_capture,
                 'player_turn': snapshot.player_turn,
+                'chain': snapshot.chain,
             })
         return entries
 

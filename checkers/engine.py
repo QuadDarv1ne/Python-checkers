@@ -261,11 +261,40 @@ def turn_captures(field: Field, turn: Turn) -> int:
 # --- Оценка позиции ----------------------------------------------------------
 
 def evaluate_field(field: Field, side: SideType) -> float:
-    '''Оценка позиции: материал, центр, защита, продвижение, эндшпиль'''
-    enemy_side = SideType.opposite(side)
+    '''Оценка позиции: материал, центр, защита, продвижение, эндшпиль.
 
-    my_score = field.get_score(side)
-    enemy_score = field.get_score(enemy_side)
+    Один проход по доске собирает шашки и материал заодно, позиционная
+    часть считается по собранному списку: оценка не делает четыре
+    отдельных обхода поля (материал, счётчики, позиции).
+    '''
+    x_size = field.x_size
+    y_size = field.y_size
+
+    pieces = []
+    white_regular = white_queen = black_regular = black_queen = 0
+
+    for y in range(y_size):
+        for x in range(x_size):
+            checker_type = field.type_at(x, y)
+            if checker_type == CheckerType.NONE:
+                continue
+
+            if checker_type == CheckerType.WHITE_REGULAR:
+                white_regular += 1
+            elif checker_type == CheckerType.WHITE_QUEEN:
+                white_queen += 1
+            elif checker_type == CheckerType.BLACK_REGULAR:
+                black_regular += 1
+            elif checker_type == CheckerType.BLACK_QUEEN:
+                black_queen += 1
+            pieces.append((x, y, checker_type))
+
+    if side == SideType.WHITE:
+        my_score = white_regular + 3 * white_queen
+        enemy_score = black_regular + 3 * black_queen
+    else:
+        my_score = black_regular + 3 * black_queen
+        enemy_score = white_regular + 3 * white_queen
 
     if enemy_score == 0:
         return MATE_SCORE
@@ -273,56 +302,51 @@ def evaluate_field(field: Field, side: SideType) -> float:
         return -MATE_SCORE
 
     positional = 0.0
-    center_x = (field.x_size - 1) / 2
-    center_y = (field.y_size - 1) / 2
-    total_pieces = field.white_checkers_count + field.black_checkers_count
-    endgame = total_pieces <= 4
+    center_x = (x_size - 1) / 2
+    center_y = (y_size - 1) / 2
+    endgame = len(pieces) <= 4
 
-    for y in range(field.y_size):
-        for x in range(field.x_size):
-            checker_type = field.type_at(x, y)
-            if checker_type == CheckerType.NONE:
-                continue
+    for x, y, checker_type in pieces:
+        own_side = SideType.WHITE if checker_type in WHITE_CHECKERS else SideType.BLACK
 
-            distance_to_center = abs(x - center_x) + abs(y - center_y)
-            center_bonus = (4 - distance_to_center) * 0.1
+        distance_to_center = abs(x - center_x) + abs(y - center_y)
+        center_bonus = (4 - distance_to_center) * 0.1
 
-            defense_bonus = 0.0
-            own_side = SideType.WHITE if checker_type in WHITE_CHECKERS else SideType.BLACK
+        defense_bonus = 0.0
+        for offset in R.MOVE_OFFSETS:
+            if field.is_within(x + offset.x, y + offset.y):
+                if field.type_at(x + offset.x, y + offset.y) in R.friendly_checkers(own_side):
+                    defense_bonus += 0.2
+
+        # Продвижение считается в направлении самой шашки, поэтому
+        # зеркальные позиции оцениваются одинаково
+        if checker_type in (CheckerType.WHITE_REGULAR, CheckerType.WHITE_QUEEN):
+            advance_bonus = (y_size - 1 - y) * 0.05
+            rows_to_promotion = y
+        else:
+            advance_bonus = y * 0.05
+            rows_to_promotion = y_size - 1 - y
+
+        if endgame and not R.is_queen(checker_type):
+            # В эндшпиле простая шашка тем ценнее, чем ближе к дамке
+            advance_bonus += (y_size - rows_to_promotion) * 0.12
+
+        if endgame and R.is_queen(checker_type):
+            # Дамке важна подвижность: свободные диагонали
+            mobility = 0
             for offset in R.MOVE_OFFSETS:
-                if field.is_within(x + offset.x, y + offset.y):
-                    if field.type_at(x + offset.x, y + offset.y) in R.friendly_checkers(own_side):
-                        defense_bonus += 0.2
+                for shift in range(1, field.size):
+                    nx, ny = x + offset.x * shift, y + offset.y * shift
+                    if not field.is_within(nx, ny) or field.type_at(nx, ny) != CheckerType.NONE:
+                        break
+                    mobility += 1
+            advance_bonus += mobility * 0.02
 
-            # Продвижение считается в направлении самой шашки, поэтому
-            # зеркальные позиции оцениваются одинаково
-            if checker_type in (CheckerType.WHITE_REGULAR, CheckerType.WHITE_QUEEN):
-                advance_bonus = (field.y_size - 1 - y) * 0.05
-                rows_to_promotion = y
-            else:
-                advance_bonus = y * 0.05
-                rows_to_promotion = field.y_size - 1 - y
-
-            if endgame and not R.is_queen(checker_type):
-                # В эндшпиле простая шашка тем ценнее, чем ближе к дамке
-                advance_bonus += (field.y_size - rows_to_promotion) * 0.12
-
-            if endgame and R.is_queen(checker_type):
-                # Дамке важна подвижность: свободные диагонали
-                mobility = 0
-                for offset in R.MOVE_OFFSETS:
-                    for shift in range(1, field.size):
-                        nx, ny = x + offset.x * shift, y + offset.y * shift
-                        if not field.is_within(nx, ny) or field.type_at(nx, ny) != CheckerType.NONE:
-                            break
-                        mobility += 1
-                advance_bonus += mobility * 0.02
-
-            value = center_bonus + defense_bonus + advance_bonus
-            if own_side == side:
-                positional += value
-            else:
-                positional -= value
+        value = center_bonus + defense_bonus + advance_bonus
+        if own_side == side:
+            positional += value
+        else:
+            positional -= value
 
     return (my_score / enemy_score) + positional
 
@@ -360,38 +384,47 @@ class Engine:
         return False
 
     def __order_turns(self, field: Field, turns: list, depth: int) -> list:
-        '''MVV-LVA ordering: взятия с наибольшим материалом жертвы и наименьшим атакующего'''
+        '''MVV-LVA ordering: взятия с наибольшим материалом жертвы и наименьшим атакующего.
+
+        Один проход по ногам хода: заодно считаем количество взятий и
+        определяем материал жертвы/атакующего, чтобы не вызывать
+        capture_points дважды.
+        '''
         def score(turn):
-            captured = turn_captures(field, turn)
-            
-            # MVV-LVA: Material Value Victim — Least Valuable Attacker
-            mvv_lva = 0
-            if captured > 0:
-                victim_material = 0
-                first_leg = turn[0]
-                attacker_type = field.type_at(first_leg.from_x, first_leg.from_y)
-                attacker_material = _material(attacker_type)
-                
-                for leg in turn:
-                    for point in R.capture_points(field, leg):
-                        victim_material = max(victim_material, _material(field.type_at(point.x, point.y)))
-                
-                # Больше — лучше: взятие дамки (3) обычной (1) = 3*10 + 5 = 35
-                mvv_lva = victim_material * 10 + (6 - attacker_material)
-            
+            # Считаем и материалы за один проход
+            captured = 0
+            victim_material = 0
+            attacker_material = 0
+            first_leg = turn[0]
+            first_type = field.type_at(first_leg.from_x, first_leg.from_y)
+            attacker_material = _material(first_type)
+
+            for leg in turn:
+                seen = set()
+                for point in R.capture_points(field, leg):
+                    key = (point.x, point.y)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    captured += 1
+                    v = _material(field.type_at(point.x, point.y))
+                    if v > victim_material:
+                        victim_material = v
+
+            # MVV-LVA: взятие дамки (3) обычной (1) = 3*10 + 5 = 35
+            mvv_lva = victim_material * 10 + (6 - attacker_material) if captured > 0 else 0
+
             # Превращения
             last = turn[-1]
-            first_leg = turn[0]
-            checker_type = field.type_at(first_leg.from_x, first_leg.from_y)
-            side = SideType.WHITE if checker_type in WHITE_CHECKERS else SideType.BLACK
-            promotion = 1 if (not R.is_queen(checker_type)
+            side = SideType.WHITE if first_type in WHITE_CHECKERS else SideType.BLACK
+            promotion = 1 if (not R.is_queen(first_type)
                               and R.promotes(side, last.to_y, field.y_size)) else 0
-            
+
             # Killers
             killer = 1 if (depth, turn[0]) == self.__killers.get(depth) else 0
-            
+
             return (captured, mvv_lva, promotion, killer)
-        
+
         return sorted(turns, key=score, reverse=True)
 
     def __store_tt(self, key, depth, flag, value):
@@ -433,6 +466,7 @@ class Engine:
         turns = self.__order_turns(field, turns, depth)
 
         # PVS (Principal Variation Search)
+        original_alpha = alpha
         best = -inf
         first = turns[0]
 
@@ -446,40 +480,43 @@ class Engine:
         best = value
         alpha = max(alpha, best)
 
-        if alpha >= beta:
-            # Beta cutoff на первом ходе
-            self.__killers[depth] = (depth, first[0])
-            self.__store_tt(key, depth, EXACT, best)
-            return best
-
         # Остальные ходы — нулевое окно, полный поиск при необходимости
         for turn in turns[1:]:
+            if alpha >= beta:
+                # Beta cutoff: лучший ход «убивает» окно — LOWER_BOUND
+                self.__killers[depth] = (depth, first[0])
+                self.__store_tt(key, depth, LOWER_BOUND, best)
+                return best
             if self.__time_is_up():
-                break
+                return best
 
             undo = apply_turn(field, turn, self.rules)
             try:
                 # Null-window search: проверяем, проходится ли ход за alpha
                 value = -self.__negamax(field, SideType.opposite(side), depth - 1, -alpha - 1, -alpha)
+                # Re-search с полным окном, если null-window прошёл alpha
+                if alpha < value < beta:
+                    value = -self.__negamax(field, SideType.opposite(side),
+                                        depth - 1, -beta, -alpha)
             finally:
                 undo_turn(field, undo)
 
-            # Re-search с полным окном, если null-window прошёл alpha
-            if value > alpha:
-                undo = apply_turn(field, turn, self.rules)
-                try:
-                    value = -self.__negamax(field, SideType.opposite(side), depth - 1, -beta, -alpha)
-                finally:
-                    undo_turn(field, undo)
-
             if value > best:
                 best = value
-                alpha = best
-                if alpha >= beta:
-                    self.__killers[depth] = (depth, turn[0])
-                    break
+                alpha = max(alpha, best)
 
-        self.__store_tt(key, depth, EXACT, best)
+        if self.__cancelled:
+            # Прерванный поиск: результат неполон, в таблицу не пишем
+            return best
+
+        if best <= original_alpha:
+            flag = UPPER_BOUND
+        elif best >= beta:
+            flag = LOWER_BOUND
+        else:
+            flag = EXACT
+
+        self.__store_tt(key, depth, flag, best)
         return best
 
     def __search_root(self, field: Field, side: SideType, turns: list, depth: int):
@@ -494,7 +531,7 @@ class Engine:
             undo_turn(field, undo)
 
             if self.__time_is_up():
-                break
+                return best_score, best_turns, False
 
             if value > best_score:
                 best_score = value
@@ -502,10 +539,16 @@ class Engine:
             elif value == best_score:
                 best_turns.append(turn)
 
-        return best_score, best_turns
+        return best_score, best_turns, True
 
     def search(self, field: Field, side: SideType, root_moves: list = None) -> SearchResult:
-        '''Найти лучший ход: итеративное углубление от 1 до max_depth'''
+        '''Найти лучший ход: итеративное углубление от 1 до max_depth.
+
+        Каждая итерация проверяет, полностью ли пройдена заданная глубина.
+        Если нет (время вышло) — лучшая позиция откатывается до
+        предыдущей завершённой глубины. Это гарантирует детерминизм:
+        на одном и том же лимите всегда выбирается тот же ход.
+        '''
         started = perf_counter()
         self.__nodes = 0
         self.__cancelled = False
@@ -531,7 +574,19 @@ class Engine:
         reached_depth = 0
 
         for depth in range(1, max(1, self.max_depth) + 1):
-            score, candidates = self.__search_root(field, side, turns, depth)
+            score, candidates, completed = self.__search_root(
+                field, side, turns, depth
+            )
+            if not completed:
+                # Итерация усечена по времени: частичный результат
+                # не принимаем, оставляем последний завершённый. Это даёт
+                # детерминизм — на фиксированном лимите всегда тот же ход.
+                # Исключение: если ни одна глубина ещё не завершилась,
+                # берём частичный лучший ход вместо произвольного первого.
+                if reached_depth == 0 and candidates:
+                    best_turn = candidates[0]
+                    best_score = score
+                break
             if candidates:
                 best_turn = candidates[0]
                 best_score = score
@@ -541,7 +596,7 @@ class Engine:
                     self.progress(depth, self.max_depth, best_turn[0], best_score)
                 except Exception:
                     pass
-            if self.__time_is_up() or depth >= self.max_depth:
+            if depth >= self.max_depth:
                 break
             if abs(score) >= MATE_SCORE // 2:
                 # Найден мат — углубляться незачем

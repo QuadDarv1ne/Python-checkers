@@ -11,7 +11,7 @@ from tkinter import (
     BooleanVar, Button, Canvas, Frame, IntVar, Label, Menu, PhotoImage,
     Scrollbar, StringVar, Tk, Toplevel,
 )
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 
 from checkers import cursor_packs
 from checkers import rules as R
@@ -73,6 +73,9 @@ RELEASE_NOTES = [
 MIN_WIDTH = 560
 MIN_HEIGHT = 640
 HISTORY_WIDTH = 176
+
+# Сколько последних ходов показывать в панели истории
+MAX_HISTORY_ROWS = 120
 
 # Размер окна при старте: доля рабочего стола
 MAX_WORK_WIDTH = 1040
@@ -157,6 +160,10 @@ class CheckersApp:
 
         self.game = None
         self.__history_rows: list[Label] = []
+        self.__history_signature = None
+        self.__resize_job = None
+        self.__pending_size = (0, 0)
+        self.__game_result = '*'
         self.__toasts = ToastManager(self.window)
 
         self.difficulty_var = IntVar(value=self.settings.difficulty)
@@ -225,8 +232,31 @@ class CheckersApp:
                                    font=('Segoe UI', 10, 'bold'), anchor='w')
         self.history_title.pack(fill='x', pady=(0, 6))
 
-        self.history_list = Frame(self.history_frame)
-        self.history_list.pack(fill='both', expand=True)
+        # Canvas + Scrollbar для прокрутки длинной истории
+        self.history_canvas = Canvas(self.history_frame, highlightthickness=0, bd=0)
+        self.history_canvas.pack(side='left', fill='both', expand=True)
+        self.history_scrollbar = Scrollbar(self.history_frame, orient='vertical',
+                                           command=self.history_canvas.yview)
+        self.history_scrollbar.pack(side='right', fill='y')
+        self.history_canvas.configure(yscrollcommand=self.history_scrollbar.set)
+
+        self.history_list = Frame(self.history_canvas)
+        self.__history_window = self.history_canvas.create_window(
+            (0, 0), window=self.history_list, anchor='nw', tags='history_window')
+        self.history_list.bind(
+            '<Configure>',
+            lambda event: self.history_canvas.configure(
+                scrollregion=self.history_canvas.bbox('all') or (0, 0, 0, 0)))
+        # Внутренний фрейм тянется по ширине холста, иначе метки жмутся слева
+        self.history_canvas.bind(
+            '<Configure>',
+            lambda event: self.history_canvas.itemconfigure(self.__history_window,
+                                                            width=event.width))
+        # Колесо ловится и виджетами внутри списка: в Tk события не наследуются,
+        # поэтому привязка идёт на всё окно с проверкой, где находится курсор
+        self.window.bind_all('<MouseWheel>', self.__on_history_wheel, add='+')
+        self.window.bind_all('<Button-4>', self.__on_history_wheel, add='+')
+        self.window.bind_all('<Button-5>', self.__on_history_wheel, add='+')
 
         self.history_hint = Label(self.history_frame, text='Ctrl+← / Ctrl+→ — листать',
                                   font=('Segoe UI', 8), anchor='w', justify='left')
@@ -259,6 +289,7 @@ class CheckersApp:
         self.history_title.configure(bg=theme.panel_bg, fg=theme.panel_fg)
         self.history_hint.configure(bg=theme.panel_bg, fg=theme.panel_muted)
         self.canvas.configure(bg=theme.canvas_bg)
+        self.history_canvas.configure(bg=theme.panel_bg)
 
         for row in self.__history_rows:
             row.configure(bg=theme.panel_bg)
@@ -281,11 +312,30 @@ class CheckersApp:
     # --- Масштабирование -----------------------------------------------------
 
     def __on_canvas_configure(self, event=None):
-        '''Подогнать доску под размер холста'''
+        '''Подогнать доску под размер холста.
+
+        Привязка <Configure> приходит на каждый пиксель изменения окна,
+        а полная перерисовка доски дорога: пересчёт откладывается на
+        несколько миллисекунд, поэтому за время протягивания окна он
+        выполняется один раз в конце.
+        '''
         if self.game is None:
             return
-        width = event.width if event is not None else self.canvas.winfo_width()
-        height = event.height if event is not None else self.canvas.winfo_height()
+        if event is not None:
+            self.__pending_size = (event.width, event.height)
+        if self.__resize_job is not None:
+            return
+        self.__resize_job = self.window.after(80, self.__apply_board_size)
+
+    def __apply_board_size(self):
+        '''Пересчитать размер клетки по последней доступной области'''
+        self.__resize_job = None
+        if self.game is None:
+            return
+        width, height = self.__pending_size
+        if not width:
+            width = self.canvas.winfo_width()
+            height = self.canvas.winfo_height()
         # Запас под координаты уже учтён внутри Game
         self.game.resize(width - 4, height - 4)
 
@@ -315,6 +365,7 @@ class CheckersApp:
         game_menu.add_command(label='Предложить ничью', command=self.offer_draw)
         game_menu.add_command(label='Сдаться', command=self.resign)
         game_menu.add_separator()
+        game_menu.add_command(label='Экспорт партии', command=self.export_game)
         game_menu.add_command(label='Выход', accelerator=SHORTCUTS['exit'], command=self.close)
 
         difficulty_menu = Menu(menu, tearoff=0)
@@ -557,6 +608,7 @@ class CheckersApp:
             toast_callback=self.__toast,
             animate=True,
         )
+        self.__game_result = '*'
         self.game.show_hover_hints = self.hover_var.get()
         self.game.set_show_coordinates(self.coords_var.get())
         self.difficulty_var.set(list(DifficultyType).index(difficulty))
@@ -649,7 +701,76 @@ class CheckersApp:
             player_won = winner_side == self.game.player_side
             kind = 'ok' if player_won else 'error'
             self.__toast(f'{winner_name} выиграли. {reason}'.strip(), kind)
+        # Результат нужен для экспорта партии в PGN
+        self.__game_result = self.__pgn_result(winner_side)
         self.update_status()
+
+    def __pgn_result(self, winner_side) -> str:
+        '''Результат партии в формате PGN для экспорта'''
+        if winner_side is None:
+            return '1/2-1/2'
+        if winner_side == SideType.WHITE:
+            return '1-0'
+        return '0-1'
+
+    def export_game(self):
+        '''Экспорт партии в формате PGN'''
+        if self.game is None:
+            return
+
+        entries = self.game.history_entries
+        if not entries:
+            self.__toast('Нет ходов для экспорта', 'warn')
+            return
+
+        from datetime import datetime
+        date_str = datetime.now().strftime('%Y.%m.%d')
+
+        # player_turn=False — ход игрока (белые при player_side=WHITE),
+        # player_turn=True — ответ ИИ (чёрные при player_side=WHITE).
+        # При игре за чёрных роли меняются, но нумерация сохраняется:
+        # нечётные индексы — первый ход пары, чётные — второй.
+        lines = [
+            '[Event "Шашки на Python"]',
+            f'[Date "{date_str}"]',
+            f'[White "{_side_name(SideType.WHITE)}"]',
+            f'[Black "{_side_name(SideType.BLACK)}"]',
+            f'[Result "{self.__game_result}"]',
+            f'[Site "Python-checkers"]',
+            '',
+        ]
+
+        # Серия взятий записывается в историю несколькими позициями
+        # (каждый шаг серии), завершённый полуход помечен chain=False:
+        # берём только их, иначе нумерация ходов собьётся.
+        # Первый полуход партии всегда за белыми, дальше стороны чередуются.
+        moves = [entry['notation'] for entry in entries if not entry['chain']]
+
+        numbered_lines = []
+        for move_num in range(1, len(moves) + 1, 2):
+            white = moves[move_num - 1]
+            if move_num < len(moves):
+                numbered_lines.append(f'{move_num}. {white} {moves[move_num]}')
+            else:
+                numbered_lines.append(f'{move_num}. {white}')
+
+        lines.extend(numbered_lines)
+        lines.append(self.__game_result)
+
+        pgn = '\n'.join(lines)
+
+        path = filedialog.asksaveasfilename(
+            defaultextension='.pgn',
+            filetypes=[('PGN файлы', '*.pgn'), ('Все файлы', '*.*')],
+            initialfile=f'checkers-{date_str}.pgn',
+        )
+        if path:
+            try:
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(pgn)
+                self.__toast(f'Партия сохранена: {path}', 'ok')
+            except OSError:
+                self.__toast('Не удалось сохранить файл', 'error')
 
     # --- Звук ----------------------------------------------------------------
 
@@ -736,17 +857,80 @@ class CheckersApp:
         if self.game is not None:
             self.game.step_forward()
 
+    def __on_history_wheel(self, event):
+        '''Прокрутка истории колесом: срабатывает только под панелью истории'''
+        if not self.__pointer_over_history():
+            return
+        if event.num == 4:
+            delta = -1
+        elif event.num == 5:
+            delta = 1
+        else:
+            # Windows и macOS: delta кратно 120, у тачпада — дробные значения
+            delta = -1 if getattr(event, 'delta', 0) > 0 else 1
+        self.__scroll_history(delta)
+
+    def __pointer_over_history(self) -> bool:
+        '''Находится ли курсор над областью списка истории'''
+        try:
+            widget = self.window.winfo_containing(self.window.winfo_pointerx(),
+                                                  self.window.winfo_pointery())
+        except (KeyError, TypeError):
+            return False
+        while widget is not None:
+            if widget is self.history_canvas or widget is self.history_scrollbar:
+                return True
+            widget = getattr(widget, 'master', None)
+        return False
+
+    def __scroll_history(self, direction: int):
+        '''Прокрутить список истории на несколько строк'''
+        try:
+            if self.history_canvas.yview() == (0.0, 1.0):
+                return
+            # У холста «units» — пиксели: листать по высоте строки,
+            # иначе колесо с шагом в 1 пиксель выглядит неподвижным
+            step = max(48, self.history_list.winfo_reqheight() // 10)
+            self.history_canvas.yview_scroll(direction * step, 'units')
+        except Exception:
+            pass
+
+    def __scroll_history_to_current(self):
+        '''Показать последнюю позицию партии'''
+        self.history_canvas.update_idletasks()
+        try:
+            region = self.history_canvas.bbox('all')
+            if region:
+                self.history_canvas.configure(scrollregion=region)
+            self.history_canvas.yview_moveto(1.0)
+        except Exception:
+            pass
+
     def __render_history(self):
-        '''Перерисовать список ходов и отметить текущую позицию'''
+        '''Перерисовать список ходов и отметить текущую позицию.
+
+        Строки пересоздаются только когда реально изменились ходы,
+        отметка или тема: без этого статус обновляется каждые 60 мс
+        во время расчёта ИИ и History перестраивалась бы заново.
+        '''
         if self.game is None:
             return
+
+        entries = self.game.history_entries[-MAX_HISTORY_ROWS:]
+        current = self.game.current_index
+        # Отметка «текущий ход» видна только когда открыт конец истории:
+        # при листании строка меняет выделение вместе с просмотром
+        browsing = self.game.is_browsing
+        signature = (tuple((entry['index'], entry['notation'], entry['capture'])
+                         for entry in entries), current, browsing, self.theme.key)
+        if signature == self.__history_signature:
+            return
+        self.__history_signature = signature
 
         for row in self.__history_rows:
             row.destroy()
         self.__history_rows.clear()
 
-        entries = self.game.history_entries[-40:]
-        current = self.game.current_index
         theme = self.theme
 
         if not entries:
@@ -772,6 +956,9 @@ class CheckersApp:
             label.pack(fill='x')
             label.bind('<Button-1>', lambda event, i=index: self.game.goto(i))
             self.__history_rows.append(label)
+
+        if not browsing:
+            self.__scroll_history_to_current()
 
     # --- Статус --------------------------------------------------------------
 
@@ -804,7 +991,7 @@ class CheckersApp:
         self.difficulty_label.config(text=' · '.join(details))
 
         self.score_label.config(
-            text=f'⚪ {self.game.white_checkers_count}  ⚫ {self.game.black_checkers_count}'
+            text=f'⚪ {self.game.white_checkers_count}  ⚫ {self.game.black_checkers_count}  Ход: {self.game.move_count}'
         )
 
         manager = self.game.sound_manager
