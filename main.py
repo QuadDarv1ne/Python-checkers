@@ -92,6 +92,8 @@ SHORTCUTS = {
     'flip': 'Ctrl+F',
     'back': 'Ctrl+Left',
     'forward': 'Ctrl+Right',
+    'first': 'Ctrl+Home',
+    'last': 'Ctrl+End',
     'exit': 'Ctrl+Q',
 }
 
@@ -443,12 +445,14 @@ class CheckersApp:
 
         history_menu = Menu(menu, tearoff=0)
         menu.add_cascade(label='История', menu=history_menu, underline=0)
-        history_menu.add_command(label='Начальная позиция', command=self.goto_first)
+        history_menu.add_command(label='Начальная позиция', accelerator=SHORTCUTS['first'],
+                                 command=self.goto_first)
         history_menu.add_command(label='Предыдущая позиция', accelerator=SHORTCUTS['back'],
                                  command=self.step_back)
         history_menu.add_command(label='Следующая позиция', accelerator=SHORTCUTS['forward'],
                                  command=self.step_forward)
-        history_menu.add_command(label='Текущая позиция', command=self.goto_last)
+        history_menu.add_command(label='Текущая позиция', accelerator=SHORTCUTS['last'],
+                                 command=self.goto_last)
 
         help_menu = Menu(menu, tearoff=0)
         menu.add_cascade(label='Справка', menu=help_menu, underline=0)
@@ -469,6 +473,8 @@ class CheckersApp:
             '<Control-f>': self.flip_board,
             '<Control-Left>': self.step_back,
             '<Control-Right>': self.step_forward,
+            '<Control-Home>': self.goto_first,
+            '<Control-End>': self.goto_last,
             '<Control-s>': self.__hotkey_sound,
             '<Control-m>': self.__hotkey_music,
             '<Control-q>': self.close,
