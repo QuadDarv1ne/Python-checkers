@@ -1030,6 +1030,8 @@ class CheckersApp:
             f'{SHORTCUTS["flip"]:<12} перевернуть доску\n'
             f'{SHORTCUTS["back"]:<12} предыдущая позиция\n'
             f'{SHORTCUTS["forward"]:<12} следующая позиция\n'
+            f'{SHORTCUTS["first"]:<12} начало истории\n'
+            f'{SHORTCUTS["last"]:<12} конец истории\n'
             f'{SHORTCUTS["sound"]:<12} звуковые эффекты\n'
             f'{SHORTCUTS["music"]:<12} музыка\n'
             f'Esc{"":<9} скрыть подсказку\n'
